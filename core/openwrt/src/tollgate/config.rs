@@ -95,6 +95,22 @@ pub fn apply_daemon_config(router: &Router, cfg: &TollGateConfig) -> Result<()> 
     let mut doc: serde_json::Value =
         serde_json::from_str(existing.trim()).unwrap_or_else(|_| serde_json::json!({}));
 
+    merge_daemon_config(&mut doc, cfg);
+
+    let json_str = serde_json::to_string_pretty(&doc).context("serialize config.json")?;
+    router
+        .upload_file("/etc/tollgate/config.json", json_str.as_bytes())
+        .context("upload /etc/tollgate/config.json")?;
+    Ok(())
+}
+
+/// Merge TollGate's daemon-facing fields into an existing `/etc/tollgate/config.json`
+/// document, preserving everything this project does not manage.
+///
+/// Split out of [`apply_daemon_config`] so the values that actually reach the
+/// router can be asserted without a router — in particular `price_unit`, whose
+/// spelling is not cosmetic (see the comment on it below).
+pub fn merge_daemon_config(doc: &mut serde_json::Value, cfg: &TollGateConfig) {
     doc["metric"] = serde_json::json!("milliseconds");
     doc["step_size"] = serde_json::json!(cfg.step_size_ms);
     doc["accepted_mints"] = serde_json::json!([{
@@ -104,15 +120,19 @@ pub fn apply_daemon_config(router: &Router, cfg: &TollGateConfig) -> Result<()> 
         "payout_interval_seconds": 60,
         "min_payout_amount": 128,
         "price_per_step": cfg.price_sats,
-        "price_unit": "sats",
+        // "sat", not "sats". This value is copied verbatim into the kind:10021
+        // advertisement's `price_per_step` tag, and the captive portal compares
+        // a Cashu note's unit ("sat") against it with strict equality. "sats"
+        // therefore made the portal reject every valid note as `#CU109
+        // "E-cash note expired — the mint has rotated its security keys"` — a
+        // false diagnosis, since the note is spendable and its keyset is live.
+        // The schema default, the config migration (`sats` -> `sat`, which only
+        // runs on a version change and so never fires on a freshly provisioned
+        // board) and the UCI `tollgate.main.currency` written above all say
+        // "sat"; this line was the lone outlier.
+        "price_unit": "sat",
         "purchase_min_steps": cfg.min_steps,
     }]);
-
-    let json_str = serde_json::to_string_pretty(&doc).context("serialize config.json")?;
-    router
-        .upload_file("/etc/tollgate/config.json", json_str.as_bytes())
-        .context("upload /etc/tollgate/config.json")?;
-    Ok(())
 }
 
 /// Set the operator's own payout Lightning address in
@@ -204,7 +224,70 @@ fn merge_payout_identity(doc: &mut serde_json::Value, address: &str) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_payout_identity, parse_identities, validate_payout_address};
+    use super::{
+        merge_daemon_config, merge_payout_identity, parse_identities, validate_payout_address,
+    };
+    use crate::tollgate::config::TollGateConfig;
+
+    fn cfg() -> TollGateConfig {
+        TollGateConfig {
+            ssid: "archipelago".into(),
+            mint_url: "https://testnut.cashu.space".into(),
+            price_sats: 10,
+            step_size_ms: 60_000,
+            min_steps: 1,
+            enabled: true,
+            payout_address: None,
+        }
+    }
+
+    /// `price_unit` reaches the customer: the daemon copies it verbatim into the
+    /// kind:10021 advertisement's `price_per_step` tag, and the captive portal
+    /// compares a Cashu note's unit against it with strict equality. Cashu spells
+    /// the unit "sat", so advertising "sats" makes the portal reject every valid
+    /// note and report `#CU109`/"the mint has rotated its security keys" — a
+    /// false diagnosis of a healthy mint. Measured on a GL-MT3000 running
+    /// tollgate-wrt 0.6.0-r1: a freshly minted 20-sat note whose keyset
+    /// `017bc604aaa08e9b` was live at testnut was refused by the portal while
+    /// the same note POSTed straight to `:2121` was accepted (HTTP 200, kind
+    /// 1022, 60000 ms granted).
+    #[test]
+    fn daemon_config_spells_the_price_unit_as_cashu_does() {
+        let mut doc = serde_json::json!({});
+        merge_daemon_config(&mut doc, &cfg());
+
+        let unit = &doc["accepted_mints"][0]["price_unit"];
+        assert_eq!(
+            unit, "sat",
+            "price_unit must be \"sat\": the portal compares it against a Cashu \
+             note's unit (\"sat\") and rejects valid money on any other spelling"
+        );
+        assert_ne!(unit, "sats", "the plural spelling breaks every purchase");
+    }
+
+    /// The merge must not disturb fields this project does not manage — the
+    /// daemon's own keys have to survive re-provisioning.
+    #[test]
+    fn daemon_config_preserves_unmanaged_fields() {
+        let mut doc = serde_json::json!({
+            "config_version": "v0.0.10",
+            "owned_identities": [{ "name": "merchant", "privatekey": "keep-secret" }],
+            "profit_share": [{ "name": "upstream", "weight": 0.21 }],
+        });
+        let owned = doc["owned_identities"].clone();
+        let share = doc["profit_share"].clone();
+
+        merge_daemon_config(&mut doc, &cfg());
+
+        assert_eq!(doc["owned_identities"], owned);
+        assert_eq!(doc["profit_share"], share);
+        assert_eq!(doc["config_version"], "v0.0.10");
+        assert_eq!(doc["accepted_mints"][0]["price_per_step"], 10);
+        assert_eq!(
+            doc["accepted_mints"][0]["url"],
+            "https://testnut.cashu.space"
+        );
+    }
 
     #[test]
     fn payout_merge_changes_only_owner_address() {
